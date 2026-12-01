@@ -408,6 +408,38 @@ def _policy_handles_rollout_postprocess(policy: PreTrainedPolicy) -> bool:
     ) is not None
 
 
+class EpisodeStepCounter:
+    """Per-env counts of policy chunks and predicted frame labels (hybrid-motion-planner extension).
+
+    ``update`` is called once per rollout step for every env still running (before any rendering filter);
+    ``summary`` closes an env's episode at its env-step length. Steps after done are never passed in.
+    """
+
+    def __init__(self, num_envs: int):
+        self._starts: list[list[int]] = [[] for _ in range(num_envs)]
+        self._labels: list[dict[str, int]] = [{} for _ in range(num_envs)]
+        self._seen = [False] * num_envs
+
+    def update(self, env_ix: int, step: int, is_new_chunk: bool, label: str | None) -> None:
+        self._seen[env_ix] = True
+        if is_new_chunk:
+            self._starts[env_ix].append(int(step))
+        if label is not None:
+            self._labels[env_ix][str(label)] = self._labels[env_ix].get(str(label), 0) + 1
+
+    def summary(self, env_ix: int, env_steps: int) -> dict[str, Any]:
+        """Optional eval_info fields for one episode; empty if no telemetry was seen for this env."""
+        if not self._seen[env_ix]:
+            return {}
+        starts = self._starts[env_ix]
+        ends = starts[1:] + [int(env_steps)]
+        return {
+            "chunk_count": len(starts),
+            "chunk_lengths": [e - b for b, e in zip(starts, ends, strict=True)],
+            "label_counts": dict(self._labels[env_ix]),
+        }
+
+
 def rollout(
     env: gym.vector.VectorEnv,
     policy: PreTrainedPolicy,
@@ -476,6 +508,7 @@ def rollout(
     done = np.array([False] * env.num_envs)
     # Hybrid-motion-planner extension (akirakudo901): track which environment is done recording
     env_done_recorded = np.array([False] * env.num_envs)
+    step_counter = EpisodeStepCounter(env.num_envs)
     max_steps = env.call("_max_episode_steps")[0]
     progbar = trange(
         max_steps,
@@ -566,6 +599,10 @@ def rollout(
                 for env_ix, telemetry in enumerate(consume_telemetry()):
                     if telemetry is None or env_done_recorded[env_ix]:
                         continue
+                    # Counted for every env, before the rendering filter (T047).
+                    step_counter.update(
+                        env_ix, step, bool(telemetry.is_new_chunk), telemetry.frame_label_str
+                    )
                     if not records_env(env_ix):
                         continue
                     chunk_output = None
@@ -668,6 +705,7 @@ def rollout(
         "reward": torch.stack(all_rewards, dim=1),
         "success": torch.stack(all_successes, dim=1),
         "done": torch.stack(all_dones, dim=1),
+        "step_counter": step_counter,
     }
     if return_observations:
         stacked_observations = {}
@@ -752,6 +790,7 @@ def eval_policy(
     all_successes = []
     all_seeds = []
     all_planning_records: list[dict[str, Any]] = []
+    all_step_fields: list[dict[str, Any]] = []
     threads = []  # for video saving threads
     n_episodes_rendered = 0  # for saving the correct number of videos
 
@@ -837,6 +876,11 @@ def eval_policy(
         # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
         # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
         mask = (torch.arange(n_steps) <= einops.repeat(done_indices + 1, "b -> b s", s=n_steps)).int()
+        # T047: per-episode length (the step cap sets done, so truncated episodes end at the cap).
+        all_step_fields.extend(
+            {"env_steps": int(d) + 1, **rollout_data["step_counter"].summary(i, int(d) + 1)}
+            for i, d in enumerate(done_indices.flatten().tolist())
+        )
         # Extend metrics.
         batch_sum_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "sum")
         sum_rewards.extend(batch_sum_rewards.tolist())
@@ -976,6 +1020,8 @@ def eval_policy(
         )
     seeds_for_info = all_seeds[:n_episodes] if all_seeds else [None] * n_episodes
     per_episode = []
+    step_fields = list(all_step_fields[:n_episodes])
+    step_fields += [{}] * (n_episodes - len(step_fields))
     for i, (sum_reward, max_reward, success, seed, plan_rec) in enumerate(
         zip(
             sum_rewards[:n_episodes],
@@ -993,6 +1039,7 @@ def eval_policy(
             "success": bool(success),
             "seed": seed,
             **plan_rec,
+            **step_fields[i],
         }
         rec["success"] = bool(success)
         rec["episode_ix"] = i
@@ -1164,6 +1211,11 @@ class TaskMetrics(TypedDict):
     planning_failure_attempts: list[int | None]
     failure_kinds: list[str]
     ompl_failure_episodes: list[dict]
+    # T047, optional parallel lists (entries None where unknown; keys absent in old results)
+    env_steps: list[int | None]
+    chunk_counts: list[int | None]
+    chunk_lengths: list[list[int] | None]
+    label_counts: list[dict[str, int] | None]
 
 
 ACC_KEYS = (
@@ -1265,6 +1317,15 @@ def eval_one(
         ompl_failure_episodes=ompl_failure_episode_entries(per_episode),
     )
     metrics.update(aggregate_ompl_failure_stats(per_episode, n=len(per_episode)))
+    # T047: additive per-episode fields, parallel to `successes`
+    for key, src in (
+        ("env_steps", "env_steps"),
+        ("chunk_counts", "chunk_count"),
+        ("chunk_lengths", "chunk_lengths"),
+        ("label_counts", "label_counts"),
+    ):
+        if any(src in ep for ep in per_episode):
+            metrics[key] = [ep.get(src) for ep in per_episode]
     return metrics
 
 
